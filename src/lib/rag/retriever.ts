@@ -1,6 +1,7 @@
 import { config } from "../config";
 import type { RetrievalInfo, Source } from "../types";
 import { getEmbedder } from "./embeddings";
+import { classifyQueryIntent, countMetricCues, countTechCues, type QueryIntent } from "./intent";
 import { searchChunks, type ChunkHit } from "./vector-store";
 import { bigrams, tokenize } from "./tokenize";
 
@@ -67,6 +68,13 @@ function makeSnippet(text: string, queryTokens: string[], max = 480): string {
   return `${prefix}${raw.trim()}${suffix}`;
 }
 
+function intentScore(candidate: Scored, intent: QueryIntent): number {
+  if (intent === "metrics") return Math.min(1, 0.45 + countMetricCues(candidate.text) * 0.04) + candidate.score * 0.1;
+  if (intent === "technologies") return Math.min(1, 0.45 + countTechCues(candidate.text) * 0.05) + candidate.score * 0.1;
+  // Summary/overview: favor earlier pages and richer text.
+  return Math.min(1, 0.5 + 0.15 / Math.max(1, candidate.pageNumber)) + candidate.score * 0.1;
+}
+
 export async function retrieve(
   userId: string,
   question: string,
@@ -98,13 +106,19 @@ export async function retrieve(
     c.score = embedder.provider === "local" ? localScore(c, queryTokens, queryBigrams, tokenDf, scored.length) : c.similarity;
   }
 
+  const intent = classifyQueryIntent(question);
   scored.sort((a, b) => b.score - a.score);
-  const above = scored.filter((c) => c.score >= embedder.minScore);
+  let pool = scored.filter((c) => c.score >= embedder.minScore);
+  if (pool.length === 0 && intent !== "specific" && scored.length > 0) {
+    for (const c of scored) c.score = Math.min(1, intentScore(c, intent));
+    scored.sort((a, b) => b.score - a.score);
+    pool = scored;
+  }
 
   // Diversity: cap passages per document so multi-document questions see every source.
   const perDoc = new Map<string, number>();
   const picked: Scored[] = [];
-  for (const c of above) {
+  for (const c of pool) {
     const count = perDoc.get(c.documentId) ?? 0;
     if (count >= config.retrieval.maxPerDocument) continue;
     perDoc.set(c.documentId, count + 1);
